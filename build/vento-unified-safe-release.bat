@@ -747,7 +747,8 @@ function Invoke-ReleasePreflight([string]$Name, [string]$Repo, [string]$Package)
         } else {
             if ($VerifyOnly) { throw 'Dogrulanacak onceki APK bulunamadi.' }
             $pubspec = [IO.File]::ReadAllText((Join-Path $Repo 'pubspec.yaml'))
-            if ($pubspec -notmatch '(?m)^version:\s*\d+\.\d+\.\d+\+(\d+)') { throw 'Mevcut build numarasi okunamadi.' }
+            # Accept both release (X.Y.Z+N) and TEST (X.Y.Z-test+N) pubspec labels.
+            if ($pubspec -notmatch '(?m)^version:\s*\d+\.\d+\.\d+(?:-test)?\+(\d+)') { throw 'Mevcut build numarasi okunamadi.' }
             $PreviousBuilds[$Name] = [int]$Matches[1]
             $logLines.Add('canonical_apk=missing')
             $logLines.Add("previous_version_code=$($PreviousBuilds[$Name])")
@@ -1196,7 +1197,7 @@ function Invoke-VentoKeygenPipeline {
         try {
             $PubspecPath = Join-Path $KeygenRoot "pubspec.yaml"
             $PubspecRaw  = [System.IO.File]::ReadAllText($PubspecPath, [System.Text.Encoding]::UTF8)
-            if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+\.\d+\.\d+\+\d+)') {
+            if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+\.\d+\.\d+(?:-test)?\+\d+)') {
                 Write-FailAndExit "Keygen pubspec.yaml icinde version okunamadi!"
             }
             $CurFullSpec = $Matches[1]

@@ -6,15 +6,24 @@ Each run writes **latest-only** per-step logs under `build/logs/` (previous `*.l
 
 ## Usage
 
-Double-click `build.bat` (or `build\vento-unified-safe-release.bat`) to choose VentoPOS, Keygen, or both and select a version. From a terminal at the umbrella root:
+Double-click `build.bat` (or `build\vento-unified-safe-release.bat`). The script **first asks whether this is a TEST or RELEASE build**, then asks which app(s) to build and which version to use. From a terminal at the umbrella root:
 
 ```powershell
 .\build.bat --both --no-open
+.\build.bat --pos --test --no-open
+.\build.bat --pos --release --no-open
 .\build.bat --pos --version 2.8.6+27 --no-open
 .\build.bat --keygen --version 1.1.4+6 --no-open
 .\build.bat --both --verify-only --no-open
 .\build.bat --self-test --no-open
 ```
+
+### TEST vs RELEASE profile
+
+| Prompt / flag | Behavior |
+| --- | --- |
+| **TEST** (`--test` or menu `[T]`) | VentoPOS gets `--dart-define=VP_DESIGN_DEMO_SEED=true` and `--dart-define=VP_AUTO_DEMO_SEED=true`. Suggested version uses the `X.Y.Z-test+N` label. APK aliases land as `VentoPOS-*-test.apk`. First launch auto-seeds Soft UI demo data once (prefs marker); Settings still shows Demo Veri Yükle/Sil. Suitable for clean test-phone installs. |
+| **RELEASE** (`--release` or menu `[R]`, default) | No demo-seed dart-defines (field SSOT). Version stays `X.Y.Z+N`. APK aliases stay `VentoPOS-*-release.apk`. |
 
 Use versions higher than the currently published APKs. The examples above are illustrative; inspect the current `pubspec.yaml` and published build first.
 
@@ -22,12 +31,14 @@ Automatic selection compares the working-tree version with both Git HEAD and the
 
 | Option | Behavior |
 | --- | --- |
+| `--test` | TEST profile: demo seed ON + `X.Y.Z-test+N` packaging for VentoPOS. |
+| `--release` | RELEASE profile: demo seed OFF / field SSOT (also the interactive default). |
 | `--pos`, `--ventopos` | Build only VentoPOS. |
 | `--keygen` | Build only the administrator app. |
 | `--both`, `--all` | Build and verify both before publishing either APK alias. |
-| `--pos-version X.Y.Z+N` | Set the VentoPOS version explicitly. |
+| `--pos-version X.Y.Z(+-test)+N` | Set the VentoPOS version explicitly. |
 | `--keygen-version X.Y.Z+N` | Set the Keygen version explicitly. |
-| `--version X.Y.Z+N` | Explicit version for a single selected target. |
+| `--version X.Y.Z(+-test)+N` | Explicit version for a single selected target. |
 | `--verify-only` | Read-only checks against existing APKs, certificate pins, signing configuration, source compatibility, and secret tracking. No version, build, or Git mutation. |
 | `--self-test` | Isolated automatic-version selection/retry, certificate rejection, increasing-build, atomic publication, missing-tool, and ZIP integrity checks. Uses temporary fixtures, not production builds. |
 | `--no-open` | Do not open the resulting release folder. |
@@ -59,14 +70,19 @@ Each package contains only the selected versioned APK(s), APK SHA-256 files, `re
 
 ### Customer / administrator APK isolation
 
-- **Customer path:** `ventoPOS/dist/` may contain only VentoPOS APKs (`VentoPOS-release.apk` and versioned `VentoPOS-v*-release.apk`). It must **never** receive a Keygen APK mirror or copy.
-- **Administrator path:** Keygen APKs stay under `ventoPOS_Keygen/dist/` (`VentoPOS_Keygen-release.apk` and versioned aliases) and under the workspace root administrator package folders (`dist/VentoPOS_Keygen-admin-update-*` / `dist/Vento-admin-release-*`).
+- **Customer path:** `ventoPOS/dist/` may contain only VentoPOS APKs. It must **never** receive a Keygen APK mirror or copy.
+- **Administrator path:** Keygen APKs stay under `ventoPOS_Keygen/dist/` and under the workspace root administrator package folders (`dist/VentoPOS_Keygen-admin-update-*` / `dist/Vento-admin-release-*`).
 - The unified release script must not publish `VentoPOS_Keygen-release.apk` into `ventoPOS/dist/`.
 
-Repository aliases remain available at:
+### APK file naming (unique per version+build)
 
-- `ventoPOS/dist/VentoPOS-release.apk` (customer only)
-- `ventoPOS_Keygen/dist/VentoPOS_Keygen-release.apk` (administrator only)
+Every published APK uses a **versioned** filename so rebuilds do not collide on a fixed name:
+
+- **VentoPOS RELEASE:** `VentoPOS-v{version}-build{N}-release.apk` plus mutable latest alias `VentoPOS-release.apk` (preflight previous-build pointer)
+- **VentoPOS TEST:** `VentoPOS-v{version}-test-build{N}-test.apk` only — **no** fixed `VentoPOS-test.apk` alias (TEST may overwrite the same versioned file while iterating)
+- **Keygen RELEASE:** `VentoPOS_Keygen-v{version}-build{N}-release.apk` plus mutable latest alias `VentoPOS_Keygen-release.apk`
+
+Release versioned archives are **immutable** (same path, different content → fail and ask for a higher build). TEST versioned archives are overwrite-friendly for the same `version+build`.
 
 Older versioned APKs and release packages remain available. Build failures preserve the prior APK aliases. Packaging or publication I/O failures stop the command; completed versioned packages and staging files remain for diagnosis. Multi-file alias replacement is not a distributed filesystem transaction.
 

@@ -310,7 +310,10 @@ $SkipCodegen  = $CliTokens -contains "--skip-codegen"
 $NoOpenDist   = $CliTokens -contains "--no-open"
 if ($SkipCodegen) { throw 'Guvenli release icin --skip-codegen desteklenmiyor.' }
 if ($CliTokens -contains '--help') {
-    Write-Host 'build.bat (or build\vento-unified-safe-release.bat) --pos|--keygen|--both [--pos-version X.Y.Z+N] [--keygen-version X.Y.Z+N]'
+    Write-Host 'build.bat (or build\vento-unified-safe-release.bat) --pos|--keygen|--both [--pos-version X.Y.Z(+-test)+N] [--keygen-version X.Y.Z+N]'
+    Write-Host '--test: TEST APK (demo seed ON, VP_DESIGN_DEMO_SEED + VP_AUTO_DEMO_SEED, X.Y.Z-test+N surum).'
+    Write-Host '--release: RELEASE / saha SSOT APK (demo seed OFF, production packaging).'
+    Write-Host 'Interactive: when neither --test nor --release is passed, the script asks first.'
     Write-Host '--verify-only: mevcut APKlari denetler; surum/derleme/Git islemi yapmaz.'
     Write-Host '--self-test: dahili sertifika, paket ve yayin testlerini calistirir.'
     Write-Host '--no-open, --commit, --push, --no-push (yerel commit), --no-git (varsayilan)'
@@ -318,14 +321,21 @@ if ($CliTokens -contains '--help') {
     Write-Host 'Includes pipeline.log, error.log, *-version.log, analyze/test/apk logs when those steps run.'
     exit 0
 }
-$AllowedSwitches = @('--pos','--ventopos','--keygen','--both','--all','--pos-version','--keygen-version','--version','--verify-only','--self-test','--no-open','--no-push','--no-git','--commit','--push')
+$AllowedSwitches = @('--pos','--ventopos','--keygen','--both','--all','--pos-version','--keygen-version','--version','--verify-only','--self-test','--no-open','--no-push','--no-git','--commit','--push','--test','--release')
+$VersionSpecPattern = '^\d+\.\d+\.\d+(?:-test)?\+[1-9]\d*$'
 for ($argumentIndex = 0; $argumentIndex -lt $CliTokens.Count; $argumentIndex++) {
     $argument = $CliTokens[$argumentIndex]
     if ($AllowedSwitches -notcontains $argument) { throw "Bilinmeyen parametre: $argument" }
     if ($argument -in @('--pos-version','--keygen-version','--version')) {
         $argumentIndex++
-        if ($argumentIndex -ge $CliTokens.Count -or $CliTokens[$argumentIndex] -notmatch '^\d+\.\d+\.\d+\+[1-9]\d*$') { throw 'Surum X.Y.Z+N biciminde olmali.' }
+        if ($argumentIndex -ge $CliTokens.Count -or $CliTokens[$argumentIndex] -notmatch $VersionSpecPattern) { throw 'Surum X.Y.Z+N veya X.Y.Z-test+N biciminde olmali.' }
     }
+}
+$BuildProfile = $null
+if ($CliTokens -contains '--test') { $BuildProfile = 'TEST' }
+if ($CliTokens -contains '--release') {
+    if ($BuildProfile -eq 'TEST') { throw '--test ve --release birlikte kullanilamaz.' }
+    $BuildProfile = 'RELEASE'
 }
 
 $TargetMode   = $null # "POS", "KEYGEN", "BOTH"
@@ -448,6 +458,38 @@ if (-not $PosRoot -and -not $KeygenRoot) {
     Write-FailAndExit "Ne ventoPOS ne de ventoPOS_Keygen klasoru bulunabildi! build\vento-unified-safe-release.bat umbrella kokunun altinda olmali."
 }
 
+if (-not $BuildProfile -and ($VerifyOnly -or $SelfTest)) { $BuildProfile = 'RELEASE' }
+if (-not $BuildProfile) {
+    Write-Host ""
+    $profileItems = @(
+        [pscustomobject]@{ Id = 'TEST'; Hotkey = 'T'; Text = '[T] TEST APK     (demo seed ON, X.Y.Z-test+N, temiz test telefonu)' }
+        [pscustomobject]@{ Id = 'RELEASE'; Hotkey = 'R'; Text = '[R] RELEASE APK  (demo seed OFF, saha SSOT / production)' }
+    )
+    $ProfileChoice = Read-ConsoleMenu `
+        -Title 'Bu derleme TEST mi, RELEASE mi?' `
+        -Items $profileItems `
+        -DefaultIndex 1 `
+        -Footer 'TEST = demo veri otomatik yuklenir. RELEASE = saha paketleme.' `
+        -AllowCancel
+    switch ($ProfileChoice) {
+        'TEST' { $BuildProfile = 'TEST' }
+        'RELEASE' { $BuildProfile = 'RELEASE' }
+        'CANCEL' { exit 0 }
+        default { $BuildProfile = 'RELEASE' }
+    }
+}
+$IsTestBuild = ($BuildProfile -eq 'TEST')
+$PosDartDefines = @()
+if ($IsTestBuild) {
+    $PosDartDefines = @(
+        '--dart-define=VP_DESIGN_DEMO_SEED=true',
+        '--dart-define=VP_AUTO_DEMO_SEED=true'
+    )
+    Write-Host "  Derleme Profili        : TEST (demo seed ON + auto-seed)" -ForegroundColor Yellow
+} else {
+    Write-Host "  Derleme Profili        : RELEASE (demo seed OFF / saha SSOT)" -ForegroundColor Green
+}
+
 if (-not $TargetMode -and ($VerifyOnly -or $SelfTest)) { $TargetMode = "BOTH" }
 if (-not $TargetMode) {
     Write-Host ""
@@ -499,17 +541,19 @@ function Select-NextVersionSpec {
         [string]$RepoDir,
         [string]$PubspecRaw,
         [string]$ForcedSpec,
-        [int]$PreviousBuild = 0
+        [int]$PreviousBuild = 0,
+        [switch]$PreferTestLabel
     )
-    if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)') {
+    if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)(?:-test)?\+(\d+)') {
         Write-FailAndExit "$AppName pubspec.yaml icinde 'version: X.Y.Z+N' formati okunamadi!"
     }
     $CurMajor = [int]$Matches[1]; $CurMinor = [int]$Matches[2]; $CurPatch = [int]$Matches[3]; $CurBuild = [int]$Matches[4]
-    $CurFullSpec = "$CurMajor.$CurMinor.$CurPatch+$CurBuild"
+    $CurLabel = if ($PubspecRaw -match '(?m)^version:\s*\d+\.\d+\.\d+-test\+') { '-test' } else { '' }
+    $CurFullSpec = "$CurMajor.$CurMinor.$CurPatch$CurLabel+$CurBuild"
 
     if (-not [string]::IsNullOrWhiteSpace($ForcedSpec)) {
-        if ($ForcedSpec -notmatch '^\d+\.\d+\.\d+\+(\d+)$') {
-            Write-FailAndExit "$AppName icin gecersiz surum formati: $ForcedSpec (Ornek: 1.1.0+15)"
+        if ($ForcedSpec -notmatch '^\d+\.\d+\.\d+(?:-test)?\+(\d+)$') {
+            Write-FailAndExit "$AppName icin gecersiz surum formati: $ForcedSpec (Ornek: 1.1.0+15 veya 1.1.0-test+15)"
         }
         if ([int]$Matches[1] -lt $CurBuild) {
             Write-FailAndExit "$AppName yeni build numarasi ($($Matches[1])) mevcuttan ($CurBuild) kucuk olamaz!"
@@ -526,8 +570,9 @@ function Select-NextVersionSpec {
         try {
             $ErrorActionPreference = "Continue"
             $HeadPub = (& git show HEAD:pubspec.yaml 2>$null | Out-String)
-            if ($LASTEXITCODE -eq 0 -and $HeadPub -match '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)') {
-                $HeadFullSpec = "$($Matches[1]).$($Matches[2]).$($Matches[3])+$($Matches[4])"
+            if ($LASTEXITCODE -eq 0 -and $HeadPub -match '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)(?:-test)?\+(\d+)') {
+                $headLabel = if ($HeadPub -match '(?m)^version:\s*\d+\.\d+\.\d+-test\+') { '-test' } else { '' }
+                $HeadFullSpec = "$($Matches[1]).$($Matches[2]).$($Matches[3])$headLabel+$($Matches[4])"
                 $HeadBuild = [int]$Matches[4]
             }
         } finally {
@@ -538,13 +583,22 @@ function Select-NextVersionSpec {
 
     if ($HeadBuild -ge 0 -and $CurBuild -gt $HeadBuild -and $CurBuild -gt $PreviousBuild) {
         Write-Host "  [$AppName] Calisma agacinda surum zaten artirilmis ($HeadFullSpec -> $CurFullSpec)." -ForegroundColor Cyan
+        if ($PreferTestLabel -and $CurFullSpec -notmatch '-test\+') {
+            return ($CurFullSpec -replace '\+', '-test+')
+        }
         return $CurFullSpec
     }
 
     $NextBuild = [Math]::Max($CurBuild, $PreviousBuild) + 1
-    $SuggestedPatch = "$CurMajor.$CurMinor.$($CurPatch + 1)+$NextBuild"
-    $SuggestedMinor = "$CurMajor.$($CurMinor + 1).0+$NextBuild"
-    $SuggestedMajor = "$($CurMajor + 1).0.0+$NextBuild"
+    $label = if ($PreferTestLabel) { '-test' } else { '' }
+    $SuggestedPatch = "$CurMajor.$CurMinor.$($CurPatch + 1)$label+$NextBuild"
+    $SuggestedMinor = "$CurMajor.$($CurMinor + 1).0$label+$NextBuild"
+    $SuggestedMajor = "$($CurMajor + 1).0.0$label+$NextBuild"
+    $KeepSpec = if ($PreferTestLabel -and $CurFullSpec -notmatch '-test\+') {
+        ($CurFullSpec -replace '\+', '-test+')
+    } else {
+        $CurFullSpec
+    }
 
     Write-Host ""
     Write-Host "  [$AppName] Mevcut Surum : $CurFullSpec  -->  Varsayilan Yeni Surum : $SuggestedPatch" -ForegroundColor Yellow
@@ -552,8 +606,8 @@ function Select-NextVersionSpec {
         [pscustomobject]@{ Id = 'PATCH'; Hotkey = 'P'; Text = "[P] Patch  ($SuggestedPatch)" }
         [pscustomobject]@{ Id = 'MINOR'; Hotkey = 'M'; Text = "[M] Minor  ($SuggestedMinor)" }
         [pscustomobject]@{ Id = 'MAJOR'; Hotkey = 'J'; Text = "[J] Major  ($SuggestedMajor)" }
-        [pscustomobject]@{ Id = 'KEEP'; Hotkey = 'K'; Text = "[K] Koru   ($CurFullSpec)" }
-        [pscustomobject]@{ Id = 'CUSTOM'; Hotkey = 'O'; Text = '[O] Ozel Gir (X.Y.Z+N)' }
+        [pscustomobject]@{ Id = 'KEEP'; Hotkey = 'K'; Text = "[K] Koru   ($KeepSpec)" }
+        [pscustomobject]@{ Id = 'CUSTOM'; Hotkey = 'O'; Text = $(if ($PreferTestLabel) { '[O] Ozel Gir (X.Y.Z-test+N)' } else { '[O] Ozel Gir (X.Y.Z+N)' }) }
     )
     $Sel = Read-ConsoleMenu `
         -Title "[$AppName] Surum secimi" `
@@ -563,10 +617,11 @@ function Select-NextVersionSpec {
     switch ($Sel) {
         'MINOR' { return $SuggestedMinor }
         'MAJOR' { return $SuggestedMajor }
-        'KEEP' { return $CurFullSpec }
+        'KEEP' { return $KeepSpec }
         'CUSTOM' {
-            $CustomInput = (Read-Host "  [$AppName] Yeni surumu girin (X.Y.Z+N)").Trim()
-            if ($CustomInput -notmatch '^\d+\.\d+\.\d+\+(\d+)$') {
+            $hint = if ($PreferTestLabel) { 'X.Y.Z-test+N' } else { 'X.Y.Z+N' }
+            $CustomInput = (Read-Host "  [$AppName] Yeni surumu girin ($hint)").Trim()
+            if ($CustomInput -notmatch '^\d+\.\d+\.\d+(?:-test)?\+(\d+)$') {
                 Write-FailAndExit "$AppName gecersiz surum formati: $CustomInput"
             }
             if ([int]$Matches[1] -lt $CurBuild) {
@@ -648,7 +703,7 @@ function Assert-ReleaseCertificate([string]$Text, [string]$Expected) {
     if ($digests.Count -ne 1 -or $digests[0] -cne $Expected) { throw 'Uretim sertifikasi onceki surumle eslesmiyor.' }
 }
 function Assert-UpgradeBuild([string]$Spec, [int]$Previous) {
-    if ($Spec -notmatch '^\d+\.\d+\.\d+\+([1-9]\d*)$' -or [int]$Matches[1] -le $Previous) { throw 'Yeni build numarasi onceki dagitilan APKdan buyuk olmali.' }
+    if ($Spec -notmatch '^\d+\.\d+\.\d+(?:-test)?\+([1-9]\d*)$' -or [int]$Matches[1] -le $Previous) { throw 'Yeni build numarasi onceki dagitilan APKdan buyuk olmali.' }
 }
 function Invoke-ReleasePreflight([string]$Name, [string]$Repo, [string]$Package) {
     Write-SubHeader "${Name}: derleme oncesi guvenlik denetimi"
@@ -712,7 +767,9 @@ function Invoke-ReleasePreflight([string]$Name, [string]$Repo, [string]$Package)
 }
 function Publish-VerifiedFile([string]$Source, [string]$Destination, [switch]$Immutable) {
     if ($Immutable -and [IO.File]::Exists($Destination)) {
-        if ((Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) { throw 'Ayni surum arsivi farkli icerikle degistirilemez.' }
+        if ((Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) {
+            throw ("Ayni surumlu APK arsivi farkli icerikle degistirilemez: {0}. Build numarasini artirin veya ayni surumu tekrar yayinlamayin." -f (Split-Path -Leaf $Destination))
+        }
         return
     }
     $directory = Split-Path -Parent $Destination
@@ -920,14 +977,15 @@ function Invoke-VentoPosPipeline {
             $PubspecPath = Join-Path $PosRoot "pubspec.yaml"
             $AppInfoPath = Join-Path $PosRoot "lib\core\constants\app_info_constants.dart"
             $PubspecRaw  = [System.IO.File]::ReadAllText($PubspecPath, [System.Text.Encoding]::UTF8)
-            if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+\.\d+\.\d+\+\d+)') {
+            if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+\.\d+\.\d+(?:-test)?\+\d+)') {
                 Write-FailAndExit "VentoPOS pubspec.yaml icinde version okunamadi!"
             }
             $CurFullSpec = $Matches[1]
             $versionLog.Add("current=$CurFullSpec")
             $versionLog.Add("previous_build=$($PreviousBuilds['VentoPOS'])")
             $versionLog.Add("forced=$ForcedPosVersion")
-            $TargetSpec  = Select-NextVersionSpec -AppName "VentoPOS" -RepoDir $PosRoot -PubspecRaw $PubspecRaw -ForcedSpec $ForcedPosVersion -PreviousBuild $PreviousBuilds['VentoPOS']
+            $versionLog.Add("build_profile=$BuildProfile")
+            $TargetSpec  = Select-NextVersionSpec -AppName "VentoPOS" -RepoDir $PosRoot -PubspecRaw $PubspecRaw -ForcedSpec $ForcedPosVersion -PreviousBuild $PreviousBuilds['VentoPOS'] -PreferTestLabel:$IsTestBuild
             $versionLog.Add("selected=$TargetSpec")
 
             Assert-UpgradeBuild $TargetSpec $PreviousBuilds['VentoPOS']
@@ -981,13 +1039,25 @@ function Invoke-VentoPosPipeline {
 
         $staleCandidate = Join-Path (Get-Location).Path 'build\app\outputs\flutter-apk\app-release.apk'
         if (Test-Path -LiteralPath $staleCandidate) { Remove-Item -LiteralPath $staleCandidate -Force }
-        $apkExit = Invoke-LoggedCommand -LogName 'pos-apk' -Command { & $FlutterBin build apk --release --no-pub --obfuscate "--split-debug-info=$SymbolsDir" "--extra-gen-snapshot-options=--strip" }
+        $apkArgs = @(
+            'build', 'apk', '--release', '--no-pub', '--obfuscate',
+            "--split-debug-info=$SymbolsDir",
+            '--extra-gen-snapshot-options=--strip'
+        ) + $PosDartDefines
+        $apkExit = Invoke-LoggedCommand -LogName 'pos-apk' -Command { & $FlutterBin @apkArgs }
         if ($apkExit -ne 0) { Write-FailAndExit "VentoPOS release APK derlemesi basarisiz oldu!" }
 
         $BuiltApk     = Join-Path $PosRoot "build\app\outputs\flutter-apk\app-release.apk"
-        $CanonicalApk = Join-Path $DistDir "VentoPOS-release.apk"
-        $VersionedApk = Join-Path $DistDir "VentoPOS-v$VerName-build$VerCode-release.apk"
-
+        $apkKind      = if ($IsTestBuild) { 'test' } else { 'release' }
+        # Always version+build in the archive name so rebuilds never collide on a
+        # fixed alias like VentoPOS-test.apk. Release keeps a mutable
+        # VentoPOS-release.apk pointer for preflight previous-build detection.
+        $VersionedApk = Join-Path $DistDir ("VentoPOS-v$VerName-build$VerCode-" + $apkKind + ".apk")
+        $CanonicalApk = if ($IsTestBuild) {
+            $VersionedApk
+        } else {
+            Join-Path $DistDir "VentoPOS-release.apk"
+        }
 
         $ApkSizeMb   = [math]::Round((Get-Item $BuiltApk).Length / 1MB, 2)
         $CertSummary = Verify-BuiltReleaseApk -ApkPath $BuiltApk -ExpectedPackageId "com.ventopos.ventopos" -ExpectedVersionCode $VerCode -ExpectedVersionName $VerName
@@ -997,17 +1067,18 @@ function Invoke-VentoPosPipeline {
         $GitPushMsg = 'Git islemi istenmedi'
 
         return [PSCustomObject]@{
-            RepoRoot     = $PosRoot
-            App          = "VentoPOS"
-            VersionSpec  = $TargetSpec
-            CandidateApk = $BuiltApk
-            CanonicalApk = $CanonicalApk
-            VersionedApk = $VersionedApk
-            MirroredApk  = $null
-            SizeMb       = $ApkSizeMb
-            Certificate  = $CertSummary
-            GitSummary   = "Commit $GitHash | $GitPushMsg"
-            DistDir      = $DistDir
+            RepoRoot          = $PosRoot
+            App               = "VentoPOS"
+            VersionSpec       = $TargetSpec
+            CandidateApk      = $BuiltApk
+            CanonicalApk      = $CanonicalApk
+            VersionedApk      = $VersionedApk
+            MirroredApk       = $null
+            ArchiveImmutable  = (-not $IsTestBuild)
+            SizeMb            = $ApkSizeMb
+            Certificate       = $CertSummary
+            GitSummary        = "Commit $GitHash | $GitPushMsg"
+            DistDir           = $DistDir
         }
     } finally {
         Pop-Location
@@ -1193,6 +1264,8 @@ function Invoke-VentoKeygenPipeline {
         if ($apkExit -ne 0) { Write-FailAndExit "VentoPOS_Keygen release APK derlemesi basarisiz oldu!" }
 
         $BuiltApk     = Join-Path $KeygenRoot "build\app\outputs\flutter-apk\app-release.apk"
+        # Versioned archive is the unique artifact; mutable -release.apk remains
+        # the preflight "latest" pointer (same pattern as VentoPOS release).
         $CanonicalApk = Join-Path $DistDir "VentoPOS_Keygen-release.apk"
         $VersionedApk = Join-Path $DistDir "VentoPOS_Keygen-v$FinalVersionName-build$FinalVersionCode-release.apk"
 
@@ -1207,17 +1280,18 @@ function Invoke-VentoKeygenPipeline {
         $GitPushMsg = 'Git islemi istenmedi'
 
         return [PSCustomObject]@{
-            RepoRoot     = $KeygenRoot
-            App          = "VentoPOS_Keygen"
-            VersionSpec  = $TargetSpec
-            CandidateApk = $BuiltApk
-            CanonicalApk = $CanonicalApk
-            VersionedApk = $VersionedApk
-            MirroredApk  = $null
-            SizeMb       = $ApkSizeMb
-            Certificate  = $CertSummary
-            GitSummary   = "Commit $GitHash | $GitPushMsg"
-            DistDir      = $DistDir
+            RepoRoot         = $KeygenRoot
+            App              = "VentoPOS_Keygen"
+            VersionSpec      = $TargetSpec
+            CandidateApk     = $BuiltApk
+            CanonicalApk     = $CanonicalApk
+            VersionedApk     = $VersionedApk
+            MirroredApk      = $null
+            ArchiveImmutable = $true
+            SizeMb           = $ApkSizeMb
+            Certificate      = $CertSummary
+            GitSummary       = "Commit $GitHash | $GitPushMsg"
+            DistDir          = $DistDir
         }
     } finally {
         Pop-Location
@@ -1287,10 +1361,26 @@ try {
     $packageLog.Add("package_zip=$($Package.Zip)")
     foreach ($result in $Results) {
         $verified = Join-Path $Package.Directory (Split-Path -Leaf $result.VersionedApk)
-        Publish-VerifiedFile $verified $result.VersionedApk -Immutable
-        Publish-VerifiedFile $verified $result.CanonicalApk
+        $archiveImmutable = $true
+        if ($result.PSObject.Properties['ArchiveImmutable']) {
+            $archiveImmutable = [bool]$result.ArchiveImmutable
+        }
+        # Versioned path is always the unique artifact (…-vX.Y.Z-buildN-…).
+        # Release archives stay immutable; TEST builds may overwrite the same
+        # versioned file while iterating without bumping the build number.
+        if ($archiveImmutable) {
+            Publish-VerifiedFile $verified $result.VersionedApk -Immutable
+        } else {
+            Publish-VerifiedFile $verified $result.VersionedApk
+        }
+        if ($result.CanonicalApk -cne $result.VersionedApk) {
+            Publish-VerifiedFile $verified $result.CanonicalApk
+        }
         if ($result.MirroredApk) { Publish-VerifiedFile $verified $result.MirroredApk }
-        $packageLog.Add("published=$($result.App) -> $($result.CanonicalApk)")
+        $packageLog.Add("published=$($result.App) -> $($result.VersionedApk)")
+        if ($result.CanonicalApk -cne $result.VersionedApk) {
+            $packageLog.Add("latest_alias=$($result.App) -> $($result.CanonicalApk)")
+        }
     }
     $packageLog.Add('result=PASS')
     Write-StepLog -LogName 'package' -Content ($packageLog -join [Environment]::NewLine)
@@ -1340,8 +1430,10 @@ Write-Section "UNIFIED SAFE RELEASE SONUC RAPORU"
 foreach ($r in $Results) {
     Write-Host "  [$($r.App)]" -ForegroundColor Yellow
     Write-Host "    * Surum & Build        : $($r.VersionSpec)" -ForegroundColor White
-    Write-Host "    * Guncel APK           : $($r.CanonicalApk) ($($r.SizeMb) MB)" -ForegroundColor Cyan
-    Write-Host "    * Arsive Ozel APK      : $($r.VersionedApk)" -ForegroundColor Cyan
+    Write-Host "    * Surumlu APK          : $($r.VersionedApk) ($($r.SizeMb) MB)" -ForegroundColor Cyan
+    if ($r.CanonicalApk -cne $r.VersionedApk) {
+        Write-Host "    * Guncel Alias         : $($r.CanonicalApk)" -ForegroundColor Cyan
+    }
     if ($r.MirroredApk) {
         Write-Host "    * Merkezi Dist Kopyasi : $($r.MirroredApk)" -ForegroundColor Cyan
     }

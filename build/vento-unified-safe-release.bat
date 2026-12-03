@@ -620,14 +620,21 @@ function Select-NextVersionSpec {
         'KEEP' { return $KeepSpec }
         'CUSTOM' {
             $hint = if ($PreferTestLabel) { 'X.Y.Z-test+N' } else { 'X.Y.Z+N' }
-            $CustomInput = (Read-Host "  [$AppName] Yeni surumu girin ($hint)").Trim()
-            if ($CustomInput -notmatch '^\d+\.\d+\.\d+(?:-test)?\+(\d+)$') {
-                Write-FailAndExit "$AppName gecersiz surum formati: $CustomInput"
+            $formatHelp = "Gecerli format: $hint (ornek: 3.3.6+84 veya 3.3.6-test+84). Build ayiraci '+' olmali; '3.3.6-test-84' gecersizdir."
+            while ($true) {
+                $CustomInput = (Read-Host "  [$AppName] Yeni surumu girin ($hint)").Trim()
+                if ($CustomInput -notmatch '^\d+\.\d+\.\d+(?:-test)?\+(\d+)$') {
+                    Write-Host "  [HATA] $AppName gecersiz surum formati: $CustomInput" -ForegroundColor Red
+                    Write-Host "  [IPUCU] $formatHelp" -ForegroundColor Yellow
+                    continue
+                }
+                if ([int]$Matches[1] -lt $CurBuild) {
+                    Write-Host "  [HATA] $AppName yeni build numarasi mevcuttan ($CurBuild) kucuk olamaz!" -ForegroundColor Red
+                    Write-Host "  [IPUCU] En az +$CurBuild veya daha yuksek bir build numarasi girin ($hint)." -ForegroundColor Yellow
+                    continue
+                }
+                return $CustomInput
             }
-            if ([int]$Matches[1] -lt $CurBuild) {
-                Write-FailAndExit "$AppName yeni build numarasi mevcuttan ($CurBuild) kucuk olamaz!"
-            }
-            return $CustomInput
         }
         default { return $SuggestedPatch }
     }

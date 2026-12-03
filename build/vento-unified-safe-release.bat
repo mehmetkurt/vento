@@ -535,6 +535,99 @@ if ($BuildKeygen -and (-not $KeygenRoot)) {
 # ---------------------------------------------------------------------------
 # Ortak Yardimci: Surum Secici & APK Imza Dogrulayici
 # ---------------------------------------------------------------------------
+function ConvertFrom-VersionSpecText {
+    param([string]$Spec)
+    if ([string]::IsNullOrWhiteSpace($Spec)) { return $null }
+    $trimmed = $Spec.Trim()
+    if ($trimmed -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-test)?\+(\d+)$') { return $null }
+    $major = [int]$Matches[1]; $minor = [int]$Matches[2]; $patch = [int]$Matches[3]; $build = [int]$Matches[4]
+    $hasTest = $trimmed -match '-test\+'
+    $label = if ($hasTest) { '-test' } else { '' }
+    return [pscustomobject]@{
+        Major = $major
+        Minor = $minor
+        Patch = $patch
+        Build = $build
+        HasTestLabel = [bool]$hasTest
+        Spec = "$major.$minor.$patch$label+$build"
+        Rank = ([int64]$major * 1000000000L) + ([int64]$minor * 1000000L) + ([int64]$patch * 1000L) + [int64]$build
+    }
+}
+
+function Get-HighestVersionRecord {
+    param([object[]]$Records)
+    $best = $null
+    foreach ($record in @($Records | Where-Object { $null -ne $_ })) {
+        if ($null -eq $best -or [int64]$record.Rank -gt [int64]$best.Rank) {
+            $best = $record
+        }
+    }
+    return $best
+}
+
+function Get-VersionRecordsFromApkNames {
+    param(
+        [string]$AppName,
+        [string[]]$SearchRoots
+    )
+    $records = New-Object System.Collections.Generic.List[object]
+    $pattern = ('^{0}-v(\d+)\.(\d+)\.(\d+)(?:-test)?-build(\d+)-(?:release|test)\.apk$' -f [regex]::Escape($AppName))
+    foreach ($root in @($SearchRoots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        Get-ChildItem -LiteralPath $root -Recurse -File -Filter ($AppName + '-v*.apk') -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                if ($_.Name -match $pattern) {
+                    $label = if ($_.Name -match '-test-build') { '-test' } else { '' }
+                    $spec = "$($Matches[1]).$($Matches[2]).$($Matches[3])$label+$($Matches[4])"
+                    $parsed = ConvertFrom-VersionSpecText $spec
+                    if ($null -ne $parsed) { $records.Add($parsed) }
+                }
+            }
+    }
+    return $records
+}
+
+function Get-HighestKnownVersionSpec {
+    param(
+        [string]$AppName,
+        [string]$RepoDir,
+        [string]$PubspecRaw,
+        [string]$AppInfoPath = '',
+        [string[]]$ExtraDistRoots = @()
+    )
+    $candidates = New-Object System.Collections.Generic.List[object]
+    $fromPubspec = $null
+    if ($PubspecRaw -match '(?m)^version:\s*(\d+\.\d+\.\d+(?:-test)?\+\d+)') {
+        $fromPubspec = ConvertFrom-VersionSpecText $Matches[1]
+        if ($null -ne $fromPubspec) { $candidates.Add($fromPubspec) }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AppInfoPath) -and (Test-Path -LiteralPath $AppInfoPath -PathType Leaf)) {
+        $appInfoRaw = [IO.File]::ReadAllText($AppInfoPath)
+        foreach ($token in @(
+            [regex]::Match($appInfoRaw, "fallbackPubspecVersionSpec\s*=\s*'([^']+)'").Groups[1].Value,
+            [regex]::Match($appInfoRaw, "appFullVersion\s*=\s*'([^']+)'").Groups[1].Value
+        )) {
+            $parsed = ConvertFrom-VersionSpecText $token
+            if ($null -ne $parsed) { $candidates.Add($parsed) }
+        }
+    }
+    $distRoots = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($RepoDir)) {
+        $distRoots.Add((Join-Path $RepoDir 'dist'))
+    }
+    foreach ($extra in @($ExtraDistRoots)) {
+        if (-not [string]::IsNullOrWhiteSpace($extra)) { $distRoots.Add($extra) }
+    }
+    foreach ($apkRecord in (Get-VersionRecordsFromApkNames -AppName $AppName -SearchRoots ($distRoots | Select-Object -Unique))) {
+        $candidates.Add($apkRecord)
+    }
+    $highest = Get-HighestVersionRecord $candidates.ToArray()
+    if ($null -eq $highest) {
+        Write-FailAndExit "$AppName icin pubspec/AppInfo/dist APK kaynaklarindan surum okunamadi!"
+    }
+    return $highest
+}
+
 function Select-NextVersionSpec {
     param(
         [string]$AppName,
@@ -542,26 +635,40 @@ function Select-NextVersionSpec {
         [string]$PubspecRaw,
         [string]$ForcedSpec,
         [int]$PreviousBuild = 0,
+        [string]$AppInfoPath = '',
+        [string[]]$ExtraDistRoots = @(),
         [switch]$PreferTestLabel
     )
-    if ($PubspecRaw -notmatch '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)(?:-test)?\+(\d+)') {
+    $treeRecord = $null
+    if ($PubspecRaw -match '(?m)^version:\s*(\d+\.\d+\.\d+(?:-test)?\+\d+)') {
+        $treeRecord = ConvertFrom-VersionSpecText $Matches[1]
+    }
+    if ($null -eq $treeRecord) {
         Write-FailAndExit "$AppName pubspec.yaml icinde 'version: X.Y.Z+N' formati okunamadi!"
     }
-    $CurMajor = [int]$Matches[1]; $CurMinor = [int]$Matches[2]; $CurPatch = [int]$Matches[3]; $CurBuild = [int]$Matches[4]
-    $CurLabel = if ($PubspecRaw -match '(?m)^version:\s*\d+\.\d+\.\d+-test\+') { '-test' } else { '' }
-    $CurFullSpec = "$CurMajor.$CurMinor.$CurPatch$CurLabel+$CurBuild"
+    $CurFullSpec = $treeRecord.Spec
+    $CurBuild = [int]$treeRecord.Build
+
+    $highest = Get-HighestKnownVersionSpec `
+        -AppName $AppName `
+        -RepoDir $RepoDir `
+        -PubspecRaw $PubspecRaw `
+        -AppInfoPath $AppInfoPath `
+        -ExtraDistRoots $ExtraDistRoots
+    $baseline = Get-HighestVersionRecord @($treeRecord, $highest)
+    $floorBuild = [Math]::Max([Math]::Max($CurBuild, [int]$PreviousBuild), [int]$baseline.Build)
 
     if (-not [string]::IsNullOrWhiteSpace($ForcedSpec)) {
         if ($ForcedSpec -notmatch '^\d+\.\d+\.\d+(?:-test)?\+(\d+)$') {
             Write-FailAndExit "$AppName icin gecersiz surum formati: $ForcedSpec (Ornek: 1.1.0+15 veya 1.1.0-test+15)"
         }
-        if ([int]$Matches[1] -lt $CurBuild) {
-            Write-FailAndExit "$AppName yeni build numarasi ($($Matches[1])) mevcuttan ($CurBuild) kucuk olamaz!"
+        if ([int]$Matches[1] -lt $floorBuild) {
+            Write-FailAndExit "$AppName yeni build numarasi ($($Matches[1])) bilinen en yuksek buildden ($floorBuild) kucuk olamaz!"
         }
         return $ForcedSpec
     }
 
-    # Reuse a prepared version only while it is newer than the published APK.
+    # Reuse a prepared working-tree bump only while it already clears HEAD, APK floor, and known max.
     $HeadBuild = -1
     $HeadFullSpec = $null
     if (Get-Command "git" -ErrorAction SilentlyContinue) {
@@ -570,10 +677,12 @@ function Select-NextVersionSpec {
         try {
             $ErrorActionPreference = "Continue"
             $HeadPub = (& git show HEAD:pubspec.yaml 2>$null | Out-String)
-            if ($LASTEXITCODE -eq 0 -and $HeadPub -match '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)(?:-test)?\+(\d+)') {
-                $headLabel = if ($HeadPub -match '(?m)^version:\s*\d+\.\d+\.\d+-test\+') { '-test' } else { '' }
-                $HeadFullSpec = "$($Matches[1]).$($Matches[2]).$($Matches[3])$headLabel+$($Matches[4])"
-                $HeadBuild = [int]$Matches[4]
+            if ($LASTEXITCODE -eq 0 -and $HeadPub -match '(?m)^version:\s*(\d+\.\d+\.\d+(?:-test)?\+\d+)') {
+                $headRecord = ConvertFrom-VersionSpecText $Matches[1]
+                if ($null -ne $headRecord) {
+                    $HeadFullSpec = $headRecord.Spec
+                    $HeadBuild = [int]$headRecord.Build
+                }
             }
         } finally {
             $ErrorActionPreference = $PrevEap
@@ -581,7 +690,12 @@ function Select-NextVersionSpec {
         }
     }
 
-    if ($HeadBuild -ge 0 -and $CurBuild -gt $HeadBuild -and $CurBuild -gt $PreviousBuild) {
+    if (
+        $HeadBuild -ge 0 -and
+        $CurBuild -gt $HeadBuild -and
+        $CurBuild -gt $PreviousBuild -and
+        [int64]$treeRecord.Rank -ge [int64]$highest.Rank
+    ) {
         Write-Host "  [$AppName] Calisma agacinda surum zaten artirilmis ($HeadFullSpec -> $CurFullSpec)." -ForegroundColor Cyan
         if ($PreferTestLabel -and $CurFullSpec -notmatch '-test\+') {
             return ($CurFullSpec -replace '\+', '-test+')
@@ -589,19 +703,26 @@ function Select-NextVersionSpec {
         return $CurFullSpec
     }
 
-    $NextBuild = [Math]::Max($CurBuild, $PreviousBuild) + 1
+    $NextBuild = $floorBuild + 1
     $label = if ($PreferTestLabel) { '-test' } else { '' }
-    $SuggestedPatch = "$CurMajor.$CurMinor.$($CurPatch + 1)$label+$NextBuild"
-    $SuggestedMinor = "$CurMajor.$($CurMinor + 1).0$label+$NextBuild"
-    $SuggestedMajor = "$($CurMajor + 1).0.0$label+$NextBuild"
-    $KeepSpec = if ($PreferTestLabel -and $CurFullSpec -notmatch '-test\+') {
-        ($CurFullSpec -replace '\+', '-test+')
+    $baseMajor = [int]$baseline.Major
+    $baseMinor = [int]$baseline.Minor
+    $basePatch = [int]$baseline.Patch
+    $SuggestedPatch = "$baseMajor.$baseMinor.$($basePatch + 1)$label+$NextBuild"
+    $SuggestedMinor = "$baseMajor.$($baseMinor + 1).0$label+$NextBuild"
+    $SuggestedMajor = "$($baseMajor + 1).0.0$label+$NextBuild"
+    $KeepSpec = if ($PreferTestLabel -and $baseline.Spec -notmatch '-test\+') {
+        ($baseline.Spec -replace '\+', '-test+')
     } else {
-        $CurFullSpec
+        $baseline.Spec
     }
 
     Write-Host ""
-    Write-Host "  [$AppName] Mevcut Surum : $CurFullSpec  -->  Varsayilan Yeni Surum : $SuggestedPatch" -ForegroundColor Yellow
+    if ($baseline.Spec -ne $CurFullSpec) {
+        Write-Host "  [$AppName] Pubspec/agac : $CurFullSpec" -ForegroundColor DarkYellow
+        Write-Host "  [$AppName] Bilinen max : $($highest.Spec) (pubspec + AppInfo + dist APK)" -ForegroundColor Cyan
+    }
+    Write-Host "  [$AppName] Mevcut Surum : $($baseline.Spec)  -->  Varsayilan Yeni Surum : $SuggestedPatch" -ForegroundColor Yellow
     $versionItems = @(
         [pscustomobject]@{ Id = 'PATCH'; Hotkey = 'P'; Text = "[P] Patch  ($SuggestedPatch)" }
         [pscustomobject]@{ Id = 'MINOR'; Hotkey = 'M'; Text = "[M] Minor  ($SuggestedMinor)" }
@@ -628,9 +749,9 @@ function Select-NextVersionSpec {
                     Write-Host "  [IPUCU] $formatHelp" -ForegroundColor Yellow
                     continue
                 }
-                if ([int]$Matches[1] -lt $CurBuild) {
-                    Write-Host "  [HATA] $AppName yeni build numarasi mevcuttan ($CurBuild) kucuk olamaz!" -ForegroundColor Red
-                    Write-Host "  [IPUCU] En az +$CurBuild veya daha yuksek bir build numarasi girin ($hint)." -ForegroundColor Yellow
+                if ([int]$Matches[1] -lt $floorBuild) {
+                    Write-Host "  [HATA] $AppName yeni build numarasi bilinen en yuksek buildden ($floorBuild) kucuk olamaz!" -ForegroundColor Red
+                    Write-Host "  [IPUCU] En az +$floorBuild veya daha yuksek bir build numarasi girin ($hint)." -ForegroundColor Yellow
                     continue
                 }
                 return $CustomInput
@@ -744,22 +865,33 @@ function Invoke-ReleasePreflight([string]$Name, [string]$Repo, [string]$Package)
         }
         $canonical = Join-Path $Repo "dist\$Name-release.apk"
         $tools = Get-AndroidBuildTools
+        $previousFromCanonical = 0
         if (Test-Path -LiteralPath $canonical) {
             $null = Verify-BuiltReleaseApk -ApkPath $canonical -ExpectedPackageId $Package -ExpectedVersionCode 0
             $metadata = (& $tools.Aapt dump badging $canonical | Select-String '^package:' | Out-String)
             if ($LASTEXITCODE -ne 0 -or $metadata -notmatch "versionCode='(\d+)'") { throw 'Onceki APK build numarasi okunamadi.' }
-            $PreviousBuilds[$Name] = [int]$Matches[1]
+            $previousFromCanonical = [int]$Matches[1]
             $logLines.Add("canonical_apk=$canonical")
-            $logLines.Add("previous_version_code=$($PreviousBuilds[$Name])")
+            $logLines.Add("canonical_version_code=$previousFromCanonical")
         } else {
             if ($VerifyOnly) { throw 'Dogrulanacak onceki APK bulunamadi.' }
-            $pubspec = [IO.File]::ReadAllText((Join-Path $Repo 'pubspec.yaml'))
-            # Accept both release (X.Y.Z+N) and TEST (X.Y.Z-test+N) pubspec labels.
-            if ($pubspec -notmatch '(?m)^version:\s*\d+\.\d+\.\d+(?:-test)?\+(\d+)') { throw 'Mevcut build numarasi okunamadi.' }
-            $PreviousBuilds[$Name] = [int]$Matches[1]
             $logLines.Add('canonical_apk=missing')
-            $logLines.Add("previous_version_code=$($PreviousBuilds[$Name])")
         }
+        $pubspec = [IO.File]::ReadAllText((Join-Path $Repo 'pubspec.yaml'))
+        $appInfoPath = if ($Name -eq 'VentoPOS') {
+            Join-Path $Repo 'lib\core\constants\app_info_constants.dart'
+        } else {
+            Join-Path $Repo 'lib\core\constants\keygen_constants.dart'
+        }
+        $highestKnown = Get-HighestKnownVersionSpec `
+            -AppName $Name `
+            -RepoDir $Repo `
+            -PubspecRaw $pubspec `
+            -AppInfoPath $appInfoPath `
+            -ExtraDistRoots @((Join-Path $script:UmbrellaRoot 'dist'))
+        $PreviousBuilds[$Name] = [Math]::Max($previousFromCanonical, [int]$highestKnown.Build)
+        $logLines.Add("highest_known_spec=$($highestKnown.Spec)")
+        $logLines.Add("previous_version_code=$($PreviousBuilds[$Name])")
         $logLines.Add("repo=$Repo")
         $logLines.Add("package=$Package")
         $logLines.Add('result=PASS')
@@ -888,6 +1020,35 @@ function Invoke-ReleaseSelfTest {
             try { Assert-UpgradeBuild $forced $fixture.Previous } catch { $forcedRejected = $true }
             if (-not $forcedRejected) { throw 'Elle girilen yayinlanmis build kabul edildi.' }
         }
+        # Stale feature-branch pubspec must not regress suggestions below dist APK / AppInfo max.
+        $staleRepo = Join-Path $testRoot 'VentoPOS-stale'
+        [IO.Directory]::CreateDirectory((Join-Path $staleRepo 'dist')) | Out-Null
+        [IO.Directory]::CreateDirectory((Join-Path $staleRepo 'lib\core\constants')) | Out-Null
+        & git -C $staleRepo init --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Stale surum testi deposu olusturulamadi.' }
+        [IO.File]::WriteAllText((Join-Path $staleRepo 'pubspec.yaml'), "version: 3.2.2-test+74`n")
+        & git -C $staleRepo -c core.autocrlf=false add -- pubspec.yaml
+        & git -C $staleRepo -c user.name=ReleaseTest -c user.email=release-test@example.invalid -c commit.gpgsign=false -c core.hooksPath=NUL commit --quiet -m 'test: stale seed'
+        if ($LASTEXITCODE -ne 0) { throw 'Stale surum HEAD kaydi olusturulamadi.' }
+        [IO.File]::WriteAllText(
+            (Join-Path $staleRepo 'lib\core\constants\app_info_constants.dart'),
+            "static const String fallbackPubspecVersionSpec = '3.3.8-test+86';`n"
+        )
+        [IO.File]::WriteAllBytes(
+            (Join-Path $staleRepo 'dist\VentoPOS-v3.3.8-test-build86-test.apk'),
+            [byte[]](1, 2, 3)
+        )
+        $stalePub = [IO.File]::ReadAllText((Join-Path $staleRepo 'pubspec.yaml'))
+        $staleSelected = Select-NextVersionSpec `
+            -AppName 'VentoPOS' `
+            -RepoDir $staleRepo `
+            -PubspecRaw $stalePub `
+            -PreviousBuild 75 `
+            -AppInfoPath (Join-Path $staleRepo 'lib\core\constants\app_info_constants.dart') `
+            -PreferTestLabel
+        if ($staleSelected -cne '3.3.9-test+87') {
+            throw "Eski pubspec'e geri dusuldu: $staleSelected; beklenen: 3.3.9-test+87"
+        }
         $source = Join-Path $testRoot 'candidate.apk'; $published = Join-Path $testRoot 'current.apk'
         [IO.File]::WriteAllText($source, 'fixture-one'); Publish-VerifiedFile $source $published
         [IO.File]::WriteAllText($source, 'fixture-two'); Publish-VerifiedFile $source $published
@@ -993,7 +1154,15 @@ function Invoke-VentoPosPipeline {
             $versionLog.Add("previous_build=$($PreviousBuilds['VentoPOS'])")
             $versionLog.Add("forced=$ForcedPosVersion")
             $versionLog.Add("build_profile=$BuildProfile")
-            $TargetSpec  = Select-NextVersionSpec -AppName "VentoPOS" -RepoDir $PosRoot -PubspecRaw $PubspecRaw -ForcedSpec $ForcedPosVersion -PreviousBuild $PreviousBuilds['VentoPOS'] -PreferTestLabel:$IsTestBuild
+            $TargetSpec  = Select-NextVersionSpec `
+                -AppName "VentoPOS" `
+                -RepoDir $PosRoot `
+                -PubspecRaw $PubspecRaw `
+                -ForcedSpec $ForcedPosVersion `
+                -PreviousBuild $PreviousBuilds['VentoPOS'] `
+                -AppInfoPath $AppInfoPath `
+                -ExtraDistRoots @((Join-Path $script:UmbrellaRoot 'dist')) `
+                -PreferTestLabel:$IsTestBuild
             $versionLog.Add("selected=$TargetSpec")
 
             Assert-UpgradeBuild $TargetSpec $PreviousBuilds['VentoPOS']
@@ -1211,7 +1380,15 @@ function Invoke-VentoKeygenPipeline {
             $versionLog.Add("current=$CurFullSpec")
             $versionLog.Add("previous_build=$($PreviousBuilds['VentoPOS_Keygen'])")
             $versionLog.Add("forced=$ForcedKeygenVersion")
-            $TargetSpec  = Select-NextVersionSpec -AppName "VentoPOS_Keygen" -RepoDir $KeygenRoot -PubspecRaw $PubspecRaw -ForcedSpec $ForcedKeygenVersion -PreviousBuild $PreviousBuilds['VentoPOS_Keygen']
+            $KeygenConstPath = Join-Path $KeygenRoot "lib\core\constants\keygen_constants.dart"
+            $TargetSpec  = Select-NextVersionSpec `
+                -AppName "VentoPOS_Keygen" `
+                -RepoDir $KeygenRoot `
+                -PubspecRaw $PubspecRaw `
+                -ForcedSpec $ForcedKeygenVersion `
+                -PreviousBuild $PreviousBuilds['VentoPOS_Keygen'] `
+                -AppInfoPath $KeygenConstPath `
+                -ExtraDistRoots @((Join-Path $script:UmbrellaRoot 'dist'))
             $versionLog.Add("selected=$TargetSpec")
 
             Assert-UpgradeBuild $TargetSpec $PreviousBuilds['VentoPOS_Keygen']

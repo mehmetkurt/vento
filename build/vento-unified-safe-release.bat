@@ -576,9 +576,15 @@ function Get-VersionRecordsFromApkNames {
         if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
         Get-ChildItem -LiteralPath $root -Recurse -File -Filter ($AppName + '-v*.apk') -ErrorAction SilentlyContinue |
             ForEach-Object {
-                if ($_.Name -match $pattern) {
-                    $label = if ($_.Name -match '-test-build') { '-test' } else { '' }
-                    $spec = "$($Matches[1]).$($Matches[2]).$($Matches[3])$label+$($Matches[4])"
+                $apkMatch = [regex]::Match($_.Name, $pattern)
+                if ($apkMatch.Success) {
+                    # Capture groups BEFORE any secondary -match (PowerShell $Matches is global).
+                    $maj = $apkMatch.Groups[1].Value
+                    $min = $apkMatch.Groups[2].Value
+                    $pat = $apkMatch.Groups[3].Value
+                    $bld = $apkMatch.Groups[4].Value
+                    $label = if ($_.Name -like '*-test-build*-test.apk') { '-test' } else { '' }
+                    $spec = "$maj.$min.$pat$label+$bld"
                     $parsed = ConvertFrom-VersionSpecText $spec
                     if ($null -ne $parsed) { $records.Add($parsed) }
                 }
@@ -660,15 +666,17 @@ function Select-NextVersionSpec {
 
     if (-not [string]::IsNullOrWhiteSpace($ForcedSpec)) {
         if ($ForcedSpec -notmatch '^\d+\.\d+\.\d+(?:-test)?\+(\d+)$') {
-            Write-FailAndExit "$AppName icin gecersiz surum formati: $ForcedSpec (Ornek: 1.1.0+15 veya 1.1.0-test+15)"
+            throw "$AppName icin gecersiz surum formati: $ForcedSpec (Ornek: 1.1.0+15 veya 1.1.0-test+15)"
         }
-        if ([int]$Matches[1] -lt $floorBuild) {
-            Write-FailAndExit "$AppName yeni build numarasi ($($Matches[1])) bilinen en yuksek buildden ($floorBuild) kucuk olamaz!"
+        if ([int]$Matches[1] -le $floorBuild) {
+            throw "$AppName yeni build numarasi ($($Matches[1])) bilinen en yuksek buildden ($floorBuild) buyuk olmali!"
         }
         return $ForcedSpec
     }
 
-    # Reuse a prepared working-tree bump only while it already clears HEAD, APK floor, and known max.
+    # Reuse a prepared working-tree bump only when it STRICTLY clears HEAD,
+    # PreviousBuild floor, AND the highest known SSOT (pubspec/AppInfo/dist).
+    # Equal-to-highest means that build was already suggested/built — bump again.
     $HeadBuild = -1
     $HeadFullSpec = $null
     if (Get-Command "git" -ErrorAction SilentlyContinue) {
@@ -694,7 +702,7 @@ function Select-NextVersionSpec {
         $HeadBuild -ge 0 -and
         $CurBuild -gt $HeadBuild -and
         $CurBuild -gt $PreviousBuild -and
-        [int64]$treeRecord.Rank -ge [int64]$highest.Rank
+        [int64]$treeRecord.Rank -gt [int64]$highest.Rank
     ) {
         Write-Host "  [$AppName] Calisma agacinda surum zaten artirilmis ($HeadFullSpec -> $CurFullSpec)." -ForegroundColor Cyan
         if ($PreferTestLabel -and $CurFullSpec -notmatch '-test\+') {
@@ -708,37 +716,34 @@ function Select-NextVersionSpec {
     $baseMajor = [int]$baseline.Major
     $baseMinor = [int]$baseline.Minor
     $basePatch = [int]$baseline.Patch
+    # Default: same x.y.z, build +1 (never re-offer the highest known build).
+    $SuggestedBuild = "$baseMajor.$baseMinor.$basePatch$label+$NextBuild"
     $SuggestedPatch = "$baseMajor.$baseMinor.$($basePatch + 1)$label+$NextBuild"
     $SuggestedMinor = "$baseMajor.$($baseMinor + 1).0$label+$NextBuild"
     $SuggestedMajor = "$($baseMajor + 1).0.0$label+$NextBuild"
-    $KeepSpec = if ($PreferTestLabel -and $baseline.Spec -notmatch '-test\+') {
-        ($baseline.Spec -replace '\+', '-test+')
-    } else {
-        $baseline.Spec
-    }
 
     Write-Host ""
     if ($baseline.Spec -ne $CurFullSpec) {
         Write-Host "  [$AppName] Pubspec/agac : $CurFullSpec" -ForegroundColor DarkYellow
         Write-Host "  [$AppName] Bilinen max : $($highest.Spec) (pubspec + AppInfo + dist APK)" -ForegroundColor Cyan
     }
-    Write-Host "  [$AppName] Mevcut Surum : $($baseline.Spec)  -->  Varsayilan Yeni Surum : $SuggestedPatch" -ForegroundColor Yellow
+    Write-Host "  [$AppName] Mevcut Surum : $($baseline.Spec)  -->  Varsayilan Yeni Surum : $SuggestedBuild" -ForegroundColor Yellow
     $versionItems = @(
+        [pscustomobject]@{ Id = 'BUILD'; Hotkey = 'B'; Text = "[B] Build  ($SuggestedBuild)" }
         [pscustomobject]@{ Id = 'PATCH'; Hotkey = 'P'; Text = "[P] Patch  ($SuggestedPatch)" }
         [pscustomobject]@{ Id = 'MINOR'; Hotkey = 'M'; Text = "[M] Minor  ($SuggestedMinor)" }
         [pscustomobject]@{ Id = 'MAJOR'; Hotkey = 'J'; Text = "[J] Major  ($SuggestedMajor)" }
-        [pscustomobject]@{ Id = 'KEEP'; Hotkey = 'K'; Text = "[K] Koru   ($KeepSpec)" }
         [pscustomobject]@{ Id = 'CUSTOM'; Hotkey = 'O'; Text = $(if ($PreferTestLabel) { '[O] Ozel Gir (X.Y.Z-test+N)' } else { '[O] Ozel Gir (X.Y.Z+N)' }) }
     )
     $Sel = Read-ConsoleMenu `
         -Title "[$AppName] Surum secimi" `
         -Items $versionItems `
         -DefaultIndex 0 `
-        -Footer 'Ok tuslari ile gezinin, Enter ile onaylayin.'
+        -Footer 'Ok tuslari ile gezinin, Enter ile onaylayin. Ayni build tekrar onerilmez.'
     switch ($Sel) {
+        'PATCH' { return $SuggestedPatch }
         'MINOR' { return $SuggestedMinor }
         'MAJOR' { return $SuggestedMajor }
-        'KEEP' { return $KeepSpec }
         'CUSTOM' {
             $hint = if ($PreferTestLabel) { 'X.Y.Z-test+N' } else { 'X.Y.Z+N' }
             $formatHelp = "Gecerli format: $hint (ornek: 3.3.6+84 veya 3.3.6-test+84). Build ayiraci '+' olmali; '3.3.6-test-84' gecersizdir."
@@ -749,15 +754,15 @@ function Select-NextVersionSpec {
                     Write-Host "  [IPUCU] $formatHelp" -ForegroundColor Yellow
                     continue
                 }
-                if ([int]$Matches[1] -lt $floorBuild) {
-                    Write-Host "  [HATA] $AppName yeni build numarasi bilinen en yuksek buildden ($floorBuild) kucuk olamaz!" -ForegroundColor Red
-                    Write-Host "  [IPUCU] En az +$floorBuild veya daha yuksek bir build numarasi girin ($hint)." -ForegroundColor Yellow
+                if ([int]$Matches[1] -le $floorBuild) {
+                    Write-Host "  [HATA] $AppName yeni build numarasi bilinen en yuksek buildden ($floorBuild) buyuk olmali!" -ForegroundColor Red
+                    Write-Host "  [IPUCU] En az +$($floorBuild + 1) veya daha yuksek bir build numarasi girin ($hint)." -ForegroundColor Yellow
                     continue
                 }
                 return $CustomInput
             }
         }
-        default { return $SuggestedPatch }
+        default { return $SuggestedBuild }
     }
 }
 
@@ -994,8 +999,8 @@ function Invoke-ReleaseSelfTest {
             return [string]$Items[$safeDefault].Id
         }
         foreach ($fixture in @(
-            @{ Name = 'VentoPOS'; Head = '2.8.4+25'; Current = '2.8.5+26'; Previous = 26; Next = '2.8.6+27' },
-            @{ Name = 'VentoPOS_Keygen'; Head = '1.1.2+4'; Current = '1.1.3+5'; Previous = 5; Next = '1.1.4+6' }
+            @{ Name = 'VentoPOS'; Head = '2.8.4+25'; Current = '2.8.5+26'; Previous = 26; Next = '2.8.5+27' },
+            @{ Name = 'VentoPOS_Keygen'; Head = '1.1.2+4'; Current = '1.1.3+5'; Previous = 5; Next = '1.1.3+6' }
         )) {
             $repo = Join-Path $testRoot $fixture.Name
             [IO.Directory]::CreateDirectory($repo) | Out-Null
@@ -1011,13 +1016,15 @@ function Invoke-ReleaseSelfTest {
             $selected = Select-NextVersionSpec -AppName $fixture.Name -RepoDir $repo -PubspecRaw $current -PreviousBuild $fixture.Previous
             if ($selected -cne $fixture.Next) { throw "Yayinlanmis build tekrar kullanildi: $selected; beklenen: $($fixture.Next)" }
             Assert-UpgradeBuild $selected $fixture.Previous
+            # Even when PreviousBuild is behind the tree, equal-to-highest must still +1 (no sticky reuse).
             $retry = Select-NextVersionSpec -AppName $fixture.Name -RepoDir $repo -PubspecRaw $current -PreviousBuild ($fixture.Previous - 1)
-            if ($retry -cne $fixture.Current) { throw 'Yayinlanmamis surum tekrar denemede korunmadi.' }
+            if ($retry -cne $fixture.Next) { throw "Ayni max build tekrar onerildi: $retry; beklenen: $($fixture.Next)" }
             $ahead = Select-NextVersionSpec -AppName $fixture.Name -RepoDir $repo -PubspecRaw $current -PreviousBuild 40
             if ($ahead -notmatch '\+41$') { throw 'APK build numarasi kaynak build numarasindan ilerideyken otomatik artirma basarisiz.' }
-            $forced = Select-NextVersionSpec -AppName $fixture.Name -RepoDir $repo -PubspecRaw $current -PreviousBuild $fixture.Previous -ForcedSpec $fixture.Current
             $forcedRejected = $false
-            try { Assert-UpgradeBuild $forced $fixture.Previous } catch { $forcedRejected = $true }
+            try {
+                $null = Select-NextVersionSpec -AppName $fixture.Name -RepoDir $repo -PubspecRaw $current -PreviousBuild $fixture.Previous -ForcedSpec $fixture.Current
+            } catch { $forcedRejected = $true }
             if (-not $forcedRejected) { throw 'Elle girilen yayinlanmis build kabul edildi.' }
         }
         # Stale feature-branch pubspec must not regress suggestions below dist APK / AppInfo max.
@@ -1046,8 +1053,37 @@ function Invoke-ReleaseSelfTest {
             -PreviousBuild 75 `
             -AppInfoPath (Join-Path $staleRepo 'lib\core\constants\app_info_constants.dart') `
             -PreferTestLabel
-        if ($staleSelected -cne '3.3.9-test+87') {
-            throw "Eski pubspec'e geri dusuldu: $staleSelected; beklenen: 3.3.9-test+87"
+        if ($staleSelected -cne '3.3.8-test+87') {
+            throw "Eski pubspec'e geri dusuldu: $staleSelected; beklenen: 3.3.8-test+87"
+        }
+        # Dist TEST APK must bump past already-built build even when pubspec was reverted.
+        [IO.File]::WriteAllBytes(
+            (Join-Path $staleRepo 'dist\VentoPOS-v3.3.9-test-build87-test.apk'),
+            [byte[]](4, 5, 6)
+        )
+        $afterDist = Select-NextVersionSpec `
+            -AppName 'VentoPOS' `
+            -RepoDir $staleRepo `
+            -PubspecRaw $stalePub `
+            -PreviousBuild 75 `
+            -AppInfoPath (Join-Path $staleRepo 'lib\core\constants\app_info_constants.dart') `
+            -PreferTestLabel
+        if ($afterDist -cne '3.3.9-test+88') {
+            throw "Dist TEST APK yok sayildi: $afterDist; beklenen: 3.3.9-test+88"
+        }
+        # RELEASE APK floor must also force +1 build.
+        [IO.File]::WriteAllBytes(
+            (Join-Path $staleRepo 'dist\VentoPOS-v3.3.9-build90-release.apk'),
+            [byte[]](7, 8, 9)
+        )
+        $releaseNext = Select-NextVersionSpec `
+            -AppName 'VentoPOS' `
+            -RepoDir $staleRepo `
+            -PubspecRaw "version: 3.3.9+90`n" `
+            -PreviousBuild 90 `
+            -AppInfoPath (Join-Path $staleRepo 'lib\core\constants\app_info_constants.dart')
+        if ($releaseNext -cne '3.3.9+91') {
+            throw "RELEASE onerisi artmadi: $releaseNext; beklenen: 3.3.9+91"
         }
         $source = Join-Path $testRoot 'candidate.apk'; $published = Join-Path $testRoot 'current.apk'
         [IO.File]::WriteAllText($source, 'fixture-one'); Publish-VerifiedFile $source $published

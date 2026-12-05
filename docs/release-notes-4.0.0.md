@@ -1,23 +1,22 @@
 # VentoPOS Sürüm Notları — 3.2.2+78 sonrası → 4.0.0 (build 89)
 
 **Hedef sürüm:** VentoPOS **4.0.0 (build 89)**  
-**Paket tipi:** Soft UI yerel (local-only) APK — `cursor/soft-ui-order-item-entry-fba8`  
+**Paket tipi:** Soft UI — **2026-12-06** itibarıyla `origin/master` / umbrella `origin/main` üzerinde (feature branch kapatıldı)  
 **Kapsam:** Yalnızca saha baseline **3.2.2+78** sonrasındaki ürün değişiklikleri (eski notlara ekleme yok; bu dosya replace).  
-**Tarih:** 4 Aralık 2026 (Europe/Istanbul)  
+**Tarih:** 4 Aralık 2026 (Europe/Istanbul); merge notu 6 Aralık 2026  
 **Kimler için:** Saha operatörleri, sipariş/ürün girişi, iade, etiket ve fason aktarımı yapan ekipler  
 
 ### Sürüm pin doğrulama (uydurma yok)
 
 | Kaynak | Sürüm |
 | --- | --- |
-| Soft UI `pubspec.yaml` + `AppInfoConstants` (HEAD `6c8fb8c`) | **4.0.0+89** (bu notların hedefi; doğrulandı) |
-| Soft UI önceki tip (`d6f7e54`) | `3.3.8-test+86` — 4.0.0 pin’inden hemen önce |
-| `origin/master` pin | `3.2.1+73` (master pin alanı SSOT’undan geride; Soft UI master’dan ileri) |
-| Saha SSOT (Mehmet, preferences) | **3.2.2+78** |
+| `origin/master` `pubspec.yaml` + `AppInfoConstants` (HEAD `f953673`) | **4.0.0+89** (bu notların hedefi; Soft UI merge ucu) |
+| Soft UI sürüm pin commit (`6c8fb8c`) | **4.0.0+89** |
+| Soft UI pin öncesi tip (`d6f7e54`) | `3.3.8-test+86` |
+| Saha SSOT (Mehmet, preferences) | **3.2.2+78** (alan; 4.0.0 henüz field release değilse eski pin geçerlidir) |
 
-**Kod ucu (Soft UI):** ventoPOS `6c8fb8c` (özellik ucu `d6f7e54` + sürüm pin) · merge-base master `95e9072`  
-**Master’da olup Soft UI’da olmayan:** yok (Soft UI, master ucunun üzerine kuruludur).  
-**Soft UI’da olup master’da olmayan:** Soft UI sipariş ürün girişi + iade son-3 seçici + overlok/DW saha düzeltmeleri (aşağıda ayrı bölüm).
+**Kod ucu:** ventoPOS `origin/master` = `f953673` · umbrella `origin/main` Soft UI merge = `843c43c` (submodule `f953673`)  
+**Kapsanan iş:** Soft UI sipariş ürün girişi + iade son-3 seçici + overlok/DW/m² yuvarlama (VEN-253 / 259 / 261 / 263).
 
 ---
 

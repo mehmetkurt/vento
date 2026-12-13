@@ -85,8 +85,39 @@ function Exit-PipelineStep([string]$StepName, [string]$Result = 'PASS') {
     if ($script:ActiveStepLog -eq $StepName) { $script:ActiveStepLog = $null }
 }
 
+$script:VersionBackups = [ordered]@{}
+$script:ReleaseCommitted = $false
+
+function Save-VersionBackup([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or $script:VersionBackups.Contains($Path)) { return }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $script:VersionBackups[$Path] = [System.IO.File]::ReadAllBytes($Path)
+    }
+}
+
+# Puts version files back to their pre-run bytes when no package was published (idempotent).
+function Restore-VersionBackups {
+    if ($script:ReleaseCommitted -or $script:VersionBackups.Count -eq 0) { return }
+    $restored = New-Object System.Collections.Generic.List[string]
+    foreach ($path in @($script:VersionBackups.Keys)) {
+        try {
+            [System.IO.File]::WriteAllBytes($path, [byte[]]$script:VersionBackups[$path])
+            $restored.Add($path)
+        } catch {
+            Write-Host "  [UYARI] Surum dosyasi geri alinamadi: $path ($($_.Exception.Message))" -ForegroundColor Yellow
+        }
+    }
+    $script:VersionBackups.Clear()
+    if ($restored.Count -gt 0) {
+        Write-Host "  [GERI ALINDI] Derleme basarisiz/iptal: surum dosyalari calisma oncesi haline getirildi:" -ForegroundColor Yellow
+        foreach ($p in $restored) { Write-Host "    - $p" -ForegroundColor Yellow }
+        Append-PipelineLog ("VERSION_ROLLBACK files=" + ($restored -join ';'))
+    }
+}
+
 function Write-FailAndExit([string]$Message) {
     Write-Host "`n  [HATA] $Message" -ForegroundColor Red
+    Restore-VersionBackups
     $active = $script:ActiveStepLog
     if (-not [string]::IsNullOrWhiteSpace($script:LogsDir)) {
         $errBody = @(
@@ -1265,6 +1296,8 @@ function Invoke-VentoPosPipeline {
                 Write-FailAndExit "VentoPOS pubspec.yaml icinde version okunamadi!"
             }
             $CurFullSpec = $Matches[1]
+            Save-VersionBackup $PubspecPath
+            Save-VersionBackup $AppInfoPath
             $versionLog.Add("current=$CurFullSpec")
             $versionLog.Add("previous_build=$($PreviousBuilds['VentoPOS'])")
             $versionLog.Add("forced=$ForcedPosVersion")
@@ -1492,10 +1525,12 @@ function Invoke-VentoKeygenPipeline {
                 Write-FailAndExit "Keygen pubspec.yaml icinde version okunamadi!"
             }
             $CurFullSpec = $Matches[1]
+            $KeygenConstPath = Join-Path $KeygenRoot "lib\core\constants\keygen_constants.dart"
+            Save-VersionBackup $PubspecPath
+            Save-VersionBackup $KeygenConstPath
             $versionLog.Add("current=$CurFullSpec")
             $versionLog.Add("previous_build=$($PreviousBuilds['VentoPOS_Keygen'])")
             $versionLog.Add("forced=$ForcedKeygenVersion")
-            $KeygenConstPath = Join-Path $KeygenRoot "lib\core\constants\keygen_constants.dart"
             $TargetSpec  = Select-NextVersionSpec `
                 -AppName "VentoPOS_Keygen" `
                 -RepoDir $KeygenRoot `
@@ -1650,6 +1685,7 @@ if ($VerifyOnly) {
     exit 0
 }
 $Results = @()
+try {
 if ($BuildPos) { $Results += (Invoke-VentoPosPipeline) }
 if ($BuildKeygen) { $Results += (Invoke-VentoKeygenPipeline) }
 $packageLog = New-Object System.Collections.Generic.List[string]
@@ -1692,6 +1728,10 @@ try {
     Write-StepLog -LogName 'error' -Content ($packageLog -join [Environment]::NewLine)
     Exit-PipelineStep 'package' 'FAIL'
     throw
+}
+$script:ReleaseCommitted = $true
+} finally {
+    Restore-VersionBackups
 }
 if (-not $NoGit) {
     $gitLog = New-Object System.Collections.Generic.List[string]

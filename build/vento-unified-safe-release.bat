@@ -441,9 +441,88 @@ if (-not $DartBin) {
     if ($DartCmd) { $DartBin = $DartCmd.Source } else { $DartBin = "dart" }
 }
 
+function Test-JavaHomeValid([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $clean = $Path.Trim().Trim('"').TrimEnd('\', '/')
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $false }
+    try { return [bool](Test-Path -LiteralPath (Join-Path $clean 'bin\java.exe') -PathType Leaf -ErrorAction Stop) } catch { return $false }
+}
+
+function Get-JavaMajorVersion([string]$Path) {
+    $releaseFile = Join-Path $Path 'release'
+    if (Test-Path -LiteralPath $releaseFile -PathType Leaf) {
+        $versionLine = Select-String -LiteralPath $releaseFile -Pattern '^JAVA_VERSION="?(\d+)(?:\.(\d+))?' | Select-Object -First 1
+        if ($versionLine) {
+            $major = [int]$versionLine.Matches[0].Groups[1].Value
+            if ($major -eq 1 -and $versionLine.Matches[0].Groups[2].Success) { $major = [int]$versionLine.Matches[0].Groups[2].Value }
+            return $major
+        }
+    }
+    return 0
+}
+
+# Session-only fallback: never writes user/machine environment variables.
+function Initialize-JavaHomeFallback {
+    $minJavaMajor = 17
+    $current = $env:JAVA_HOME
+    if (Test-JavaHomeValid $current) { return }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($scope in @('User', 'Machine')) {
+        $scoped = [Environment]::GetEnvironmentVariable('JAVA_HOME', $scope)
+        if (-not [string]::IsNullOrWhiteSpace($scoped)) { $candidates.Add($scoped.Trim().Trim('"').TrimEnd('\', '/')) }
+    }
+    foreach ($studio in @(
+        (Join-Path $env:ProgramFiles 'Android\Android Studio\jbr'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Android Studio\jbr'),
+        (Join-Path $env:ProgramFiles 'Android\Android Studio Preview\jbr')
+    )) { if ($studio) { $candidates.Add($studio) } }
+    foreach ($vendorRoot in @('Eclipse Adoptium', 'Java', 'Microsoft', 'Zulu', 'Amazon Corretto', 'BellSoft', 'Semeru')) {
+        $vendorPath = Join-Path $env:ProgramFiles $vendorRoot
+        if (Test-Path -LiteralPath $vendorPath -PathType Container) {
+            Get-ChildItem -LiteralPath $vendorPath -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^(jdk|jre)' } |
+                Sort-Object Name -Descending |
+                ForEach-Object { $candidates.Add($_.FullName) }
+        }
+    }
+    $javaOnPath = Get-Command 'java' -ErrorAction SilentlyContinue
+    if ($javaOnPath -and $javaOnPath.Source) {
+        $candidates.Add((Split-Path -Parent (Split-Path -Parent $javaOnPath.Source)))
+    }
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        if (-not (Test-JavaHomeValid $candidate)) { continue }
+        if ((Get-JavaMajorVersion $candidate) -lt $minJavaMajor) { continue }
+        $reason = if ([string]::IsNullOrWhiteSpace($current)) { 'JAVA_HOME tanimli degil' } else { "JAVA_HOME gecersiz ($current)" }
+        Write-WarnMsg "$reason; bu oturum icin gecerli JDK kullaniliyor: $candidate"
+        $env:JAVA_HOME = $candidate
+        Append-PipelineLog "JAVA_HOME fallback: $candidate (reason=$reason)"
+        return
+    }
+    Write-FailAndExit "Gecerli bir JDK ($minJavaMajor+) bulunamadi (JAVA_HOME='$current'). JDK 17+ kurup JAVA_HOME ayarlayin."
+}
+
+# Flutter prefers `flutter config jdk-dir` over JAVA_HOME and exports it to Gradle, so a dangling
+# jdk-dir breaks assembleRelease even when JAVA_HOME is valid. Repair it only when it is broken.
+function Repair-FlutterJdkDir {
+    if (-not (Test-JavaHomeValid $env:JAVA_HOME)) { return }
+    $configured = $null
+    $configLines = @(& $FlutterBin config --list 2>$null)
+    foreach ($configLine in $configLines) {
+        if ([string]$configLine -match '^\s*jdk-dir:\s*(.+?)\s*$' -and $Matches[1] -notmatch '^\(Not set\)') {
+            $configured = $Matches[1]
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($configured) -or (Test-JavaHomeValid $configured)) { return }
+    $target = $env:JAVA_HOME.Trim().Trim('"').TrimEnd('\', '/')
+    Write-WarnMsg "flutter config jdk-dir gecersiz ($configured); gecerli JDK'ya guncelleniyor: $target"
+    & $FlutterBin config --jdk-dir "$target" 2>&1 | Out-Null
+    Append-PipelineLog "flutter jdk-dir repaired: $configured -> $target"
+}
+
 $script:BatDir = $BatDir
 $script:UmbrellaRoot = $UmbrellaRoot
 Initialize-ReleaseLogs
+if (-not $VerifyOnly -and -not $SelfTest) { Initialize-JavaHomeFallback; Repair-FlutterJdkDir }
 
 # ---------------------------------------------------------------------------
 # Baslangic Ozeti ve Hedef Secim Menusu

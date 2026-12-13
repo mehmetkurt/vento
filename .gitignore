@@ -57,3 +57,6 @@ node_modules/
 !.env.production
 *.tsbuildinfo
 coverage/
+
+# Local scratch worktrees and Flutter test output
+/.worktrees/
